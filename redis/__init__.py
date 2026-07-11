@@ -47,7 +47,8 @@ def int_or_str(value):
         return value
 
 
-__version__ = "7.4.1"
+# Private post-release containing the #4057 async Cluster cleanup backport.
+__version__ = "7.4.1.post1"
 
 VERSION = tuple(map(int_or_str, __version__.split(".")))
 

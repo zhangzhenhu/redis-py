@@ -2625,6 +2625,63 @@ class TestNodesManager:
 
         await rc.aclose()
 
+    async def test_initialize_reuses_cached_nodes_and_refreshes_server_type(
+        self,
+    ) -> None:
+        """Keep live connection pools when a topology refresh changes roles."""
+        first_slots = [[0, 16383, [default_host, 7000, "node_0"]]]
+        second_slots = [
+            [
+                0,
+                8191,
+                [default_host, 7001, "node_1"],
+                [default_host, 7000, "node_0"],
+            ],
+            [
+                8192,
+                16383,
+                [default_host, 7001, "node_1"],
+                [default_host, 7000, "node_0"],
+            ],
+        ]
+        cluster_slots = [first_slots]
+
+        async def mocked_execute_command(self, *args, **kwargs):
+            if args[0] == "CLUSTER SLOTS":
+                return cluster_slots[0]
+            return None
+
+        with mock.patch.object(
+            ClusterNode, "execute_command", autospec=True
+        ) as execute_command:
+            execute_command.side_effect = mocked_execute_command
+            nodes_manager = NodesManager(
+                startup_nodes=[ClusterNode(default_host, 7000)],
+                require_full_coverage=True,
+                connection_kwargs={},
+            )
+
+            await nodes_manager.initialize()
+            first_node = nodes_manager.nodes_cache[
+                get_node_name(default_host, 7000)
+            ]
+
+            cluster_slots[0] = second_slots
+            await nodes_manager.initialize()
+
+            # slots_cache must retain the canonical object that owns the pool.
+            assert nodes_manager.slots_cache[0][1] is first_node
+            assert first_node.server_type == REPLICA
+            assert (
+                nodes_manager.nodes_cache[
+                    get_node_name(default_host, 7001)
+                ].server_type
+                == PRIMARY
+            )
+            for nodes in nodes_manager.slots_cache.values():
+                for node in nodes:
+                    assert node is nodes_manager.nodes_cache[node.name]
+
     async def test_init_slots_cache_cluster_mode_disabled(self) -> None:
         """
         Test that creating a RedisCluster failes if one of the startup nodes
@@ -2912,6 +2969,10 @@ class TestClusterNodeConnectionHandling:
         conn1 = mock.AsyncMock(spec=Connection)
         conn2 = mock.AsyncMock(spec=Connection)
         conn3 = mock.AsyncMock(spec=Connection)
+        # These mocks do not own sockets; avoid destructor warnings in the test.
+        conn1.is_connected = False
+        conn2.is_connected = False
+        conn3.is_connected = False
 
         # Add all connections to _connections
         node._connections = [conn1, conn2, conn3]
@@ -2937,6 +2998,10 @@ class TestClusterNodeConnectionHandling:
         conn1 = mock.AsyncMock(spec=Connection)
         conn2 = mock.AsyncMock(spec=Connection)
         conn3 = mock.AsyncMock(spec=Connection)
+        # These mocks do not own sockets; avoid destructor warnings in the test.
+        conn1.is_connected = False
+        conn2.is_connected = False
+        conn3.is_connected = False
 
         # Add all connections to _connections
         node._connections = [conn1, conn2, conn3]
@@ -2971,33 +3036,50 @@ class TestClusterNodeConnectionHandling:
 
     async def test_release_with_reconnect_flag(self) -> None:
         """
-        Test that release() adds connection to _free even if marked for reconnect.
-        Disconnect happens lazily via disconnect_if_needed() when next acquired.
+        Test that release() disconnects a marked connection before pooling it.
         """
+        class FakeConnection:
+            def __init__(self) -> None:
+                self.disconnect_called = False
+                self.is_connected = True
+
+            def should_reconnect(self) -> bool:
+                return True
+
+            async def disconnect(self) -> None:
+                self.disconnect_called = True
+                self.is_connected = False
+
         node = ClusterNode(default_host, 7000)
-
-        # Create a mock connection marked for reconnect
-        conn = mock.AsyncMock(spec=Connection)
-        conn.should_reconnect.return_value = True
-
+        conn = FakeConnection()
         node._connections = [conn]
 
-        # Release the connection - sync, just adds to _free
+        # release() is sync, so the disconnect must complete in a task.
         node.release(conn)
 
-        # Connection should be in _free, disconnect happens lazily on acquire
+        await asyncio.sleep(0)
+
+        assert conn.disconnect_called is True
+        assert conn.is_connected is False
         assert conn in node._free
-        conn.disconnect.assert_not_called()
 
     async def test_release_without_reconnect_flag(self) -> None:
         """
         Test that release() adds connection to _free without disconnect.
         """
-        node = ClusterNode(default_host, 7000)
+        class FakeConnection:
+            def __init__(self) -> None:
+                self.disconnect_called = False
+                self.is_connected = False
 
-        # Create a mock connection NOT marked for reconnect
-        conn = mock.AsyncMock(spec=Connection)
-        conn.should_reconnect.return_value = False
+            def should_reconnect(self) -> bool:
+                return False
+
+            async def disconnect(self) -> None:
+                self.disconnect_called = True
+
+        node = ClusterNode(default_host, 7000)
+        conn = FakeConnection()
 
         node._connections = [conn]
 
@@ -3005,7 +3087,7 @@ class TestClusterNodeConnectionHandling:
         node.release(conn)
 
         # Connection should NOT be disconnected but added to _free
-        conn.disconnect.assert_not_called()
+        assert conn.disconnect_called is False
         assert conn in node._free
 
     async def test_disconnect_if_needed_disconnects_when_reconnect_needed(
